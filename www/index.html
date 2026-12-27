@@ -1329,9 +1329,24 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     return Boolean(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
   }
 
+  function getNativePlugin(name) {
+    const cap = window.Capacitor;
+    if (!cap) return null;
+    if (cap.Plugins && cap.Plugins[name]) return cap.Plugins[name];
+    if (typeof cap.registerPlugin === 'function') {
+      try { return cap.registerPlugin(name); } catch (e) {}
+    }
+    if (typeof cap.nativePromise === 'function') {
+      return new Proxy({}, {
+        get: (_, method) => (method === 'then' ? undefined : (opts) => cap.nativePromise(name, String(method), opts || {})),
+      });
+    }
+    return null;
+  }
+
   async function saveBlobNative(blob, filename) {
-    const Filesystem = window.Capacitor.Plugins && window.Capacitor.Plugins.Filesystem;
-    const Share = window.Capacitor.Plugins && window.Capacitor.Plugins.Share;
+    const Filesystem = getNativePlugin('Filesystem');
+    const Share = getNativePlugin('Share');
     if (!Filesystem) throw new Error('Android dosya sistemi eklentisi yuklenemedi.');
     const safeName = filename.replace(/[<>:"/\\|?*]/g, '_');
     const base64Data = await blobToBase64(blob);
@@ -1340,14 +1355,14 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
       data: base64Data,
       directory: 'CACHE',
     });
-    if (Share) {
+    if (Share && saved && saved.uri) {
       await Share.share({
         title: safeName,
         url: saved.uri,
         dialogTitle: 'Dosyayi kaydet veya paylas',
       });
     }
-    return saved.uri;
+    return saved && saved.uri;
   }
 
   async function triggerDownload(url, filename, blobOverride) {
@@ -1842,30 +1857,200 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     setProgress('Excel tablosu okunuyor...', 'Sayfalar PDF tablosuna dönüştürülüyor...');
 
     const buffer = await file.arrayBuffer();
-    const wb = window.XLSX.read(buffer, { type: 'array' });
+    let wb;
+    try {
+      wb = window.XLSX.read(buffer, { type: 'array', cellDates: true });
+    } catch (e) {
+      throw new Error('Excel dosyası okunamadı: ' + (e && e.message ? e.message : e));
+    }
+    if (!wb || !wb.SheetNames || wb.SheetNames.length === 0) {
+      throw new Error('Excel dosyasında sayfa bulunamadı.');
+    }
 
-    let htmlParts = '';
-    wb.SheetNames.forEach((sheetName) => {
-      const ws = wb.Sheets[sheetName];
-      const tableHtml = window.XLSX.utils.sheet_to_html(ws);
-      htmlParts += `<div class="sheet-title">${sheetName}</div>${tableHtml}`;
-    });
+    // Her PDF sayfası ayrı ve küçük bir canvas'a çizilir (telefon canvas limitlerine takılmaz)
+    const pdfDoc = await window.PDFLib.PDFDocument.create();
+    const PT_W = orient === 'landscape' ? 841.89 : 595.28;
+    const PT_H = orient === 'landscape' ? 595.28 : 841.89;
+    const S = 2; // 1pt = 2px (net yazı)
+    const CW = Math.round(PT_W * S);
+    const CH = Math.round(PT_H * S);
+    const MARGIN = 24 * S;
+    const availW = CW - MARGIN * 2;
+    const BASE_FONT = 9 * S;
+    const MIN_FONT = 4.5 * S;
+    const FONT = 'Arial, Roboto, "Segoe UI", sans-serif';
+    const NUM_RE = /^[-+(]?[\d\s.,%₺$€£()+-]+$/;
 
-    renderSandbox.style.width = orient === 'landscape' ? '1060px' : '760px';
-    renderSandbox.innerHTML = htmlParts;
+    const canvas = document.createElement('canvas');
+    canvas.width = CW;
+    canvas.height = CH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Cihaz çizim alanı oluşturamadı.');
+    let pageCount = 0;
 
-    setProgress('PDF oluşturuluyor...');
-    const opt = {
-      margin: 8,
-      filename: `${baseName(file.name)}.pdf`,
-      image: { type: 'jpeg', quality: 0.94 },
-      html2canvas: { scale: 1.8, useCORS: true },
-      jsPDF: { unit: 'mm', format: 'a4', orientation: orient },
-      pagebreak: { mode: ['avoid-all', 'css', 'legacy'] },
+    const clearPage = () => {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, CW, CH);
     };
-    const pdfBlob = await window.html2pdf().set(opt).from(renderSandbox).outputPdf('blob');
-    renderSandbox.innerHTML = '';
-    finishDownload(pdfBlob, opt.filename);
+
+    const flushPage = async () => {
+      const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.9));
+      if (!blob) throw new Error('PDF sayfası oluşturulamadı (cihaz belleği yetersiz olabilir).');
+      const img = await pdfDoc.embedJpg(await blob.arrayBuffer());
+      const page = pdfDoc.addPage([PT_W, PT_H]);
+      page.drawImage(img, { x: 0, y: 0, width: PT_W, height: PT_H });
+      pageCount++;
+    };
+
+    const wrapText = (text, maxW, maxLines) => {
+      if (!text) return [''];
+      if (ctx.measureText(text).width <= maxW) return [text];
+      const lines = [];
+      let cur = '';
+      for (const word of text.split(' ')) {
+        const test = cur ? cur + ' ' + word : word;
+        if (ctx.measureText(test).width <= maxW) {
+          cur = test;
+          continue;
+        }
+        if (cur) lines.push(cur);
+        if (ctx.measureText(word).width > maxW) {
+          let part = '';
+          for (const ch of word) {
+            if (part && ctx.measureText(part + ch).width > maxW) {
+              lines.push(part);
+              part = ch;
+            } else {
+              part += ch;
+            }
+          }
+          cur = part;
+        } else {
+          cur = word;
+        }
+      }
+      if (cur) lines.push(cur);
+      if (lines.length > maxLines) {
+        const cut = lines.slice(0, maxLines);
+        cut[maxLines - 1] = cut[maxLines - 1].replace(/.{0,2}$/, '') + '…';
+        return cut;
+      }
+      return lines;
+    };
+
+    for (let si = 0; si < wb.SheetNames.length; si++) {
+      const sheetName = wb.SheetNames[si];
+      const ws = wb.Sheets[sheetName];
+      if (!ws || !ws['!ref']) continue;
+
+      let rows = window.XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '', blankrows: false });
+      rows = (rows || []).map((r) =>
+        (Array.isArray(r) ? r : []).map((v) => (v == null ? '' : String(v).replace(/\s+/g, ' ').trim()))
+      );
+      rows = rows.filter((r) => r.some((c) => c !== ''));
+      if (rows.length === 0) continue;
+
+      let colCount = 0;
+      rows.forEach((r) => {
+        if (r.length > colCount) colCount = r.length;
+      });
+      const usedCols = [];
+      for (let c = 0; c < colCount; c++) {
+        if (rows.some((r) => (r[c] || '') !== '')) usedCols.push(c);
+      }
+      rows = rows.map((r) => usedCols.map((c) => r[c] || ''));
+      const nCols = usedCols.length;
+      if (nCols === 0) continue;
+
+      setProgress(`"${sheetName}" hazırlanıyor (${si + 1}/${wb.SheetNames.length})...`);
+
+      // Sütun genişlikleri
+      ctx.font = `${BASE_FONT}px ${FONT}`;
+      const pad0 = 3 * S;
+      const maxColW = availW * 0.45;
+      const natW = new Array(nCols).fill(14 * S);
+      rows.forEach((r) =>
+        r.forEach((t, c) => {
+          if (!t) return;
+          const w = Math.min(maxColW, ctx.measureText(t).width + pad0 * 2);
+          if (w > natW[c]) natW[c] = w;
+        })
+      );
+      const total = natW.reduce((a, b) => a + b, 0);
+      const k = total > availW ? availW / total : 1;
+      const colW = natW.map((w) => w * k);
+      const fontPx = Math.max(MIN_FONT, BASE_FONT * k);
+      const pad = Math.max(1.5 * S, pad0 * k);
+      const lineH = fontPx * 1.25;
+      const maxLines = 6;
+
+      clearPage();
+      let y = MARGIN;
+
+      // Sayfa başlığı
+      ctx.textBaseline = 'top';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#111111';
+      ctx.font = `bold ${11 * S}px ${FONT}`;
+      ctx.fillText(sheetName, MARGIN, y);
+      y += 11 * S + 4 * S;
+      ctx.fillStyle = '#e53935';
+      ctx.fillRect(MARGIN, y, Math.min(availW, colW.reduce((a, b) => a + b, 0)), 1.5 * S);
+      y += 6 * S;
+
+      ctx.font = `${fontPx}px ${FONT}`;
+      ctx.lineWidth = 1;
+
+      for (let ri = 0; ri < rows.length; ri++) {
+        const row = rows[ri];
+        const cellLines = row.map((t, c) => wrapText(t, colW[c] - pad * 2, maxLines));
+        const nLines = Math.max(1, ...cellLines.map((l) => l.length));
+        const rowH = nLines * lineH + pad * 2;
+
+        if (y + rowH > CH - MARGIN && y > MARGIN) {
+          await flushPage();
+          clearPage();
+          y = MARGIN;
+          ctx.font = `${fontPx}px ${FONT}`;
+          ctx.textBaseline = 'top';
+        }
+
+        if (ri % 2 === 1) {
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillRect(MARGIN, y, colW.reduce((a, b) => a + b, 0), rowH);
+        }
+
+        let x = MARGIN;
+        for (let c = 0; c < nCols; c++) {
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.strokeRect(x, y, colW[c], rowH);
+          const text = row[c];
+          if (text) {
+            ctx.fillStyle = '#111111';
+            const isNum = NUM_RE.test(text) && /\d/.test(text);
+            ctx.textAlign = isNum ? 'right' : 'left';
+            const tx = isNum ? x + colW[c] - pad : x + pad;
+            cellLines[c].forEach((ln, li) => ctx.fillText(ln, tx, y + pad + li * lineH));
+          }
+          x += colW[c];
+        }
+        ctx.textAlign = 'left';
+        y += rowH;
+
+        if (ri % 150 === 0) {
+          setProgress(`"${sheetName}": satır ${ri + 1} / ${rows.length}`);
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      await flushPage();
+    }
+
+    if (pageCount === 0) throw new Error('Excel dosyasında PDF yapılacak veri bulunamadı.');
+
+    setProgress('PDF kaydediliyor...');
+    const pdfBytes = await pdfDoc.save();
+    finishDownload(new Blob([pdfBytes], { type: 'application/pdf' }), `${baseName(file.name)}.pdf`);
   }
 
   // 6. Merge PDF
