@@ -1,0 +1,9 @@
+{
+  "appId": "com.yerelconvert.app",
+  "appName": "YerelConvert",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true
+  }
+}
